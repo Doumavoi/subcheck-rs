@@ -1,7 +1,8 @@
-//! Checks that sidecar subtitles are in sync with the audio of their video. Read-only.
+//! Checks that sidecar subtitles are in sync with the audio of their video, and fixes the
+//! clearly shifted ones when asked to (`FIX=1`).
 mod align;
 
-use crate::align::{BIN_MS, Verdict, Window, align, parse_srt};
+use crate::align::{BIN_MS, Fit, Verdict, Window, align, parse_srt, retime};
 use anyhow::{Context, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -159,6 +160,38 @@ fn to_check(
         .collect()
 }
 
+/// Rewrites `sub` in place, keeping the original next to it as `.srt.orig`. `Ok(Err(why))` when
+/// the file is deliberately left alone.
+fn fix(
+    sub: &Path,
+    raw: &[u8],
+    fit: &Fit,
+    windows: &[Window],
+) -> anyhow::Result<Result<(), &'static str>> {
+    if !fit.safe_to_fix() {
+        return Ok(Err("not sure enough, or too small"));
+    }
+    // One correction per file: a second one would stack on the first.
+    // shortcut: a file replaced later by Bazarr is then only reported.
+    let backup = sub.with_extension("srt.orig");
+    if backup.exists() {
+        return Ok(Err("already corrected once"));
+    }
+    let Some(fixed) = retime(raw, fit.ratio, fit.offset_ms) else {
+        return Ok(Err("UTF-16 file"));
+    };
+    if !align(windows, &parse_srt(&fixed)).is_some_and(|f| f.in_sync()) {
+        return Ok(Err("corrected timings do not check out"));
+    }
+    std::fs::copy(sub, &backup).context("backup")?;
+    // In place, not by rename: on a union filesystem a new file could land on another disk.
+    std::fs::write(sub, &fixed).context("write")?;
+    if std::fs::read(sub)? != fixed {
+        bail!("read back differs, original kept in {}", backup.display());
+    }
+    Ok(Ok(()))
+}
+
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
         .ok()
@@ -179,6 +212,7 @@ fn main() -> anyhow::Result<()> {
     // 0: check everything. Otherwise only subtitles written in the last N days.
     let since_days: u64 = env_or("SINCE_DAYS", "0").parse().context("SINCE_DAYS")?;
     let max_files: usize = env_or("MAX_FILES", "0").parse().context("MAX_FILES")?;
+    let apply = matches!(env_or("FIX", "0").as_str(), "1" | "true");
     let since = match since_days {
         0 => SystemTime::UNIX_EPOCH,
         days => SystemTime::now() - Duration::from_secs(days * 86_400),
@@ -195,7 +229,7 @@ fn main() -> anyhow::Result<()> {
     }
     println!("{} videos with subtitles to check", videos.len());
 
-    let (mut ok, mut shifted, mut unknown, mut errors) = (0, 0, 0, 0);
+    let (mut ok, mut fixed, mut shifted, mut unknown, mut errors) = (0, 0, 0, 0, 0);
     for (video, subs) in &videos {
         // Decode the audio once, then judge every sidecar of that video.
         let windows = match listen(video) {
@@ -207,28 +241,48 @@ fn main() -> anyhow::Result<()> {
             }
         };
         for sub in subs {
-            let cues = match std::fs::read(sub) {
-                Ok(raw) => parse_srt(&raw),
+            let raw = match std::fs::read(sub) {
+                Ok(raw) => raw,
                 Err(err) => {
                     errors += 1;
                     println!("ERREUR   {}: {err}", sub.display());
                     continue;
                 }
             };
-            let fit = align(&windows, &cues);
+            let fit = align(&windows, &parse_srt(&raw));
             match fit.as_ref().map(|f| (f.verdict(), f)) {
                 Some((Verdict::Ok, _)) => {
                     ok += 1;
                     println!("OK       {}", sub.display());
                 }
                 Some((Verdict::Shifted, f)) => {
-                    shifted += 1;
-                    println!(
-                        "DECALE   {:+.1} s, ratio {:.4}  {}",
+                    let found = format!(
+                        "{:+.1} s, ratio {:.4}, second peak {:.2}",
                         f.offset_ms as f64 / 1000.0,
                         f.ratio,
-                        sub.display()
+                        f.runner_up / f.score
                     );
+                    let outcome = if apply {
+                        fix(sub, &raw, f, &windows)
+                    } else if f.safe_to_fix() {
+                        Ok(Err("would be corrected with FIX=1"))
+                    } else {
+                        Ok(Err("not sure enough, or too small"))
+                    };
+                    match outcome {
+                        Ok(Ok(())) => {
+                            fixed += 1;
+                            println!("CORRIGE  {found}  {}", sub.display());
+                        }
+                        Ok(Err(why)) => {
+                            shifted += 1;
+                            println!("DECALE   {found} ({why})  {}", sub.display());
+                        }
+                        Err(err) => {
+                            errors += 1;
+                            println!("ERREUR   {}: {err:#}", sub.display());
+                        }
+                    }
                 }
                 _ => {
                     unknown += 1;
@@ -237,8 +291,8 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
-    println!("done: ok={ok} decale={shifted} inconnu={unknown} erreurs={errors}");
-    if errors > 0 && ok + shifted + unknown == 0 {
+    println!("done: ok={ok} corrige={fixed} decale={shifted} inconnu={unknown} erreurs={errors}");
+    if errors > 0 && ok + fixed + shifted + unknown == 0 {
         bail!("nothing could be checked");
     }
     Ok(())
@@ -247,6 +301,54 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixes_once_and_keeps_the_original() {
+        let dir = std::env::temp_dir().join(format!("subcheck-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sub = dir.join("Film.fr.srt");
+        // Speech exactly under the cues once they are moved 4 s earlier.
+        let spoken: Vec<(i64, i64)> = (0..60)
+            .map(|i: i64| {
+                let start = i * 3_000 + (i * i * 137) % 1_500;
+                (start, start + 600 + (i * 373) % 900)
+            })
+            .collect();
+        let at = |t: i64| {
+            format!(
+                "00:{:02}:{:02},{:03}",
+                t / 60_000,
+                t / 1_000 % 60,
+                t % 1_000
+            )
+        };
+        let srt: String = spoken
+            .iter()
+            .map(|&(s, e)| format!("1\n{} --> {}\nbonjour\n\n", at(s + 4_000), at(e + 4_000)))
+            .collect();
+        std::fs::write(&sub, &srt).unwrap();
+        let windows: Vec<Window> = [0i64, 60_000, 120_000]
+            .into_iter()
+            .map(|start| {
+                let mask: Vec<f32> = (0..50_000 / BIN_MS)
+                    .map(|i| {
+                        let t = start + i * BIN_MS;
+                        f32::from(u8::from(spoken.iter().any(|&(s, e)| t >= s && t < e)))
+                    })
+                    .collect();
+                Window::new(start, &mask)
+            })
+            .collect();
+        let fit = align(&windows, &parse_srt(srt.as_bytes())).unwrap();
+        let outcome = fix(&sub, srt.as_bytes(), &fit, &windows).unwrap();
+        assert_eq!(outcome, Ok(()), "{fit:?}");
+        assert_ne!(std::fs::read_to_string(&sub).unwrap(), srt);
+        let backup = dir.join("Film.fr.srt.orig");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), srt);
+        let again = fix(&sub, srt.as_bytes(), &fit, &windows).unwrap();
+        assert_eq!(again, Err("already corrected once"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn picks_sidecars_of_the_right_video_and_language() {

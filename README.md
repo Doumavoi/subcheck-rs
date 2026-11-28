@@ -1,7 +1,7 @@
 # subcheck-rs
 
-Checks that sidecar `.srt` files are in sync with the audio of their video. It reports, it never
-writes or renames anything.
+Checks that sidecar `.srt` files are in sync with the audio of their video, and re-times the ones
+that are clearly off when `FIX=1`. Without it, nothing is written.
 
 ## How
 
@@ -15,6 +15,14 @@ then slid over it (±60 s, and the usual framerate ratios) to find where they fi
 | `DECALE` | a clear fit elsewhere: shift in seconds and framerate ratio are printed |
 | `INCONNU` | no clear fit: subtitles of another episode, **or** too much music, or too little dialogue |
 
+## What gets fixed
+
+Only a `DECALE` file that is at least 2 s off (or has a framerate mismatch), with a second peak at
+most half the best one and every window agreeing. Only the timing lines are rewritten, whatever the
+encoding. The original stays next to it as `<name>.srt.orig`, and a file is corrected once: to undo,
+rename the `.orig` back. `INCONNU` files are never touched: re-timing the subtitles of another
+episode would only make them look right.
+
 `INCONNU` is not proof of a bad file. On a cartoon full of music about a third of good subtitles
 land there. The thresholds were tuned on a small set (10 films, 12 episodes, one library), and a
 `DECALE` of tens of seconds deserves a look on screen before acting.
@@ -22,7 +30,10 @@ land there. The thresholds were tuned on a small set (10 films, 12 episodes, one
 ## Run
 
 ```sh
+# report only
 docker run --rm -v /mnt/media:/media:ro ghcr.io/doumavoi/subcheck-rs:main
+# fix
+docker run --rm -e FIX=1 -v /mnt/media:/media ghcr.io/doumavoi/subcheck-rs:main
 ```
 
 | Variable | Default | |
@@ -31,3 +42,4 @@ docker run --rm -v /mnt/media:/media:ro ghcr.io/doumavoi/subcheck-rs:main
 | `LANGUAGES` | `fr` | sidecar languages (`Movie.fr.srt`, `Movie.fr.sdh.srt`; forced tracks are skipped) |
 | `SINCE_DAYS` | `0` | only subtitles written in the last N days (0: all) |
 | `MAX_FILES` | `0` | cap on videos per run (0: no cap) |
+| `FIX` | `0` | `1`: rewrite the clearly shifted files (mount the media read-write) |

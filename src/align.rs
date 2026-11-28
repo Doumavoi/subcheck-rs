@@ -104,6 +104,12 @@ const MAX_RUNNER_UP: f64 = 0.65;
 const AGREE_MS: i64 = 600;
 /// Controls with correct subtitles measured up to 0.4 s of bias.
 const SHIFTED_MS: i64 = 1_000;
+/// Rewriting a file asks for more than reporting it. Wrong pairs with two agreeing windows never
+/// got below 0.68.
+const FIX_MAX_RUNNER_UP: f64 = 0.5;
+/// Below this, the detector's own bias is too large a share of the correction.
+const FIX_MIN_MS: i64 = 2_000;
+const FIXED_MS: i64 = 500;
 
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
@@ -114,14 +120,28 @@ pub enum Verdict {
 }
 
 impl Fit {
-    pub fn verdict(&self) -> Verdict {
-        let agreeing = self
-            .windows
+    fn agreeing(&self) -> usize {
+        self.windows
             .iter()
             .flatten()
             .filter(|w| (*w - self.offset_ms).abs() <= AGREE_MS)
-            .count();
-        if self.score <= 0.0 || self.runner_up > self.score * MAX_RUNNER_UP || agreeing < 2 {
+            .count()
+    }
+
+    /// Sure enough, and far enough off, to rewrite the file.
+    pub fn safe_to_fix(&self) -> bool {
+        self.verdict() == Verdict::Shifted
+            && (self.offset_ms.abs() >= FIX_MIN_MS || self.ratio != 1.0)
+            && self.runner_up <= self.score * FIX_MAX_RUNNER_UP
+            && self.agreeing() == self.windows.iter().flatten().count()
+    }
+
+    pub fn in_sync(&self) -> bool {
+        self.verdict() == Verdict::Ok && self.offset_ms.abs() <= FIXED_MS
+    }
+
+    pub fn verdict(&self) -> Verdict {
+        if self.score <= 0.0 || self.runner_up > self.score * MAX_RUNNER_UP || self.agreeing() < 2 {
             Verdict::Unknown
         } else if self.offset_ms.abs() >= SHIFTED_MS || self.ratio != 1.0 {
             Verdict::Shifted
@@ -190,6 +210,60 @@ fn timestamp(raw: &str) -> Option<i64> {
         total = total * 60 + part.parse::<i64>().ok()?;
     }
     Some(total * 1000 + ms.parse::<i64>().ok()?)
+}
+
+fn stamp(ms: i64, separator: char) -> String {
+    format!(
+        "{:02}:{:02}:{:02}{separator}{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1_000 % 60,
+        ms % 1_000
+    )
+}
+
+/// Where the first timestamp at or after `from` sits in `line`, its value and its separator.
+fn find_stamp(line: &[u8], from: usize) -> Option<(usize, usize, i64, char)> {
+    let start = from + line.get(from..)?.iter().position(u8::is_ascii_digit)?;
+    let end = line[start..]
+        .iter()
+        .position(|b| !(b.is_ascii_digit() || b":,.".contains(b)))
+        .map_or(line.len(), |n| start + n);
+    let text = std::str::from_utf8(&line[start..end]).ok()?;
+    let separator = if text.contains(',') { ',' } else { '.' };
+    let value = timestamp(text).filter(|_| text.contains(':'))?;
+    Some((start, end, value, separator))
+}
+
+/// `None` when the line is not a timing line.
+fn retime_line(line: &[u8], ratio: f64, offset_ms: i64) -> Option<Vec<u8>> {
+    let arrow = line.windows(3).position(|w| w == b"-->")?;
+    let from = find_stamp(&line[..arrow], 0)?;
+    let to = find_stamp(line, arrow + 3)?;
+    let moved = |t: i64| ((t as f64 * ratio) as i64 + offset_ms).max(0);
+    let mut out = line[..from.0].to_vec();
+    out.extend(stamp(moved(from.2), from.3).bytes());
+    out.extend_from_slice(&line[from.1..to.0]);
+    out.extend(stamp(moved(to.2), to.3).bytes());
+    out.extend_from_slice(&line[to.1..]);
+    Some(out)
+}
+
+/// The same file with every timing moved to `t * ratio + offset_ms`; other bytes are kept as they
+/// are, whatever the encoding.
+/// shortcut: UTF-16 files are only reported, add decoding if one ever needs fixing.
+pub fn retime(raw: &[u8], ratio: f64, offset_ms: i64) -> Option<Vec<u8>> {
+    if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        match retime_line(line, ratio, offset_ms) {
+            Some(new) => out.extend(new),
+            None => out.extend_from_slice(line),
+        }
+    }
+    Some(out)
 }
 
 /// Sound descriptions and song lines do not line up with speech.
@@ -352,6 +426,60 @@ mod tests {
                 fit.as_ref().map(Fit::verdict)
             );
         }
+    }
+
+    #[test]
+    fn retiming_a_shifted_file_puts_it_back_in_sync() {
+        let spoken = dialogue();
+        let srt: Vec<u8> = spoken
+            .iter()
+            .flat_map(|&(s, e)| {
+                let times = format!(
+                    "1\r\n{} --> {}\r\n",
+                    stamp(s + 4_000, ','),
+                    stamp(e + 4_000, ',')
+                );
+                [times.as_bytes(), b"\xe9t\xe9\r\n\r\n"].concat()
+            })
+            .collect();
+        let windows: Vec<Window> = [0, 100_000, 200_000]
+            .into_iter()
+            .map(|start| speech_for(&spoken, start, 60_000))
+            .collect();
+        let fit = align(&windows, &parse_srt(&srt)).unwrap();
+        assert!(fit.safe_to_fix(), "{fit:?}");
+        let fixed = retime(&srt, fit.ratio, fit.offset_ms).unwrap();
+        assert!(align(&windows, &parse_srt(&fixed)).unwrap().in_sync());
+        assert_eq!(parse_srt(&fixed), spoken);
+        assert_eq!(fixed.len(), srt.len());
+        assert_eq!(
+            fixed.iter().filter(|&&b| b == 0xE9).count(),
+            2 * spoken.len()
+        );
+    }
+
+    #[test]
+    fn retime_keeps_the_layout_and_never_goes_negative() {
+        let srt = b"\xef\xbb\xbf1\n00:00:01.000 --> 00:00:03.000 X1:5\n<i>a --> b</i>\n";
+        let expected = b"\xef\xbb\xbf1\n00:00:00.000 --> 00:00:01.000 X1:5\n<i>a --> b</i>\n";
+        assert_eq!(retime(srt, 1.0, -2_000).unwrap(), expected.to_vec());
+        assert_eq!(retime(&[0xFF, 0xFE, b'1', 0], 1.0, 0), None);
+    }
+
+    #[test]
+    fn only_large_and_unambiguous_shifts_are_fixed() {
+        let fit = |offset_ms: i64, ratio: f64, runner_up: f64, third: i64| Fit {
+            ratio,
+            offset_ms,
+            score: 1.0,
+            runner_up,
+            windows: vec![Some(offset_ms), Some(offset_ms), Some(third)],
+        };
+        assert!(fit(5_000, 1.0, 0.3, 5_100).safe_to_fix());
+        assert!(fit(0, 0.96, 0.3, 0).safe_to_fix());
+        assert!(!fit(1_500, 1.0, 0.3, 1_500).safe_to_fix());
+        assert!(!fit(5_000, 1.0, 0.6, 5_000).safe_to_fix());
+        assert!(!fit(5_000, 1.0, 0.3, -30_000).safe_to_fix());
     }
 
     #[test]
