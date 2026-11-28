@@ -115,6 +115,12 @@ const FIXED_MS: i64 = 500;
 const NEAR_MS: i64 = 300;
 const NEAR_STEP_MS: i64 = 100;
 const MIN_REFERENCE_CUES: usize = 12;
+/// Every stretch must agree this closely with the correction taken from the embedded track.
+const TRACK_AGREE_MS: i64 = 500;
+/// On 94 videos, right pairs met at least 40 % of the cues and no other shift did more than 71 % as
+/// well; random pairs met at most 34 % and another shift always did at least 76 % as well.
+const TRACK_MIN_SHARE: f64 = 0.37;
+const TRACK_MAX_RUNNER_UP: f64 = 0.74;
 /// Cues this close to the edge of a stretch may have their partner outside it.
 const EDGE_MS: i64 = 5_000;
 
@@ -159,47 +165,85 @@ impl Fit {
     }
 }
 
-/// Shift to add to `starts` so that most of them meet one of the `reference` starts (sorted).
-fn residual(starts: &[i64], reference: &[i64]) -> i64 {
-    let met = |d: i64| {
-        starts
-            .iter()
-            .filter(|&&t| {
-                let i = reference.partition_point(|&r| r < t + d - NEAR_MS);
-                reference.get(i).is_some_and(|&r| r <= t + d + NEAR_MS)
-            })
-            .count()
-    };
+/// How far each start moved by `shift` is from the first `reference` start (sorted) within reach.
+fn gaps<'a>(starts: &'a [i64], reference: &'a [i64], shift: i64) -> impl Iterator<Item = i64> + 'a {
+    starts.iter().filter_map(move |&t| {
+        let i = reference.partition_point(|&r| r < t + shift - NEAR_MS);
+        let met = reference.get(i).filter(|&&r| r <= t + shift + NEAR_MS)?;
+        Some(met - t - shift)
+    })
+}
+
+/// Shift to add to `starts` so that most of them meet a `reference` start, and how many then do.
+fn best_shift(starts: &[i64], reference: &[i64]) -> (i64, usize) {
     let steps = MAX_OFFSET_MS / NEAR_STEP_MS;
     (-steps..=steps)
         .map(|i| i * NEAR_STEP_MS)
-        .max_by_key(|&d| (met(d), -d.abs()))
-        .unwrap_or(0)
+        .map(|shift| (shift, gaps(starts, reference, shift).count()))
+        .max_by_key(|&(shift, met)| (met, -shift.abs()))
+        .unwrap_or((0, 0))
 }
 
-/// May the re-timed `cues` be written? A video with its own text track (`embedded` cue starts,
-/// sorted) must agree in every stretch; otherwise only an unambiguous, large, plain shift passes.
-pub fn confirm(
-    fit: &Fit,
-    windows: &[Window],
+/// Correction that puts the cues on those of the video's own subtitles.
+#[derive(Debug)]
+pub struct TrackFit {
+    pub ratio: f64,
+    pub offset_ms: i64,
+}
+
+impl TrackFit {
+    pub fn in_sync(&self) -> bool {
+        self.ratio == 1.0 && self.offset_ms.abs() <= FIXED_MS
+    }
+}
+
+/// `embedded`: cue starts (sorted) of the track inside `spans`. `None` when it cannot tell: too
+/// sparse, or no single correction suits every stretch (other episode, different cut).
+pub fn align_to_track(
     cues: &[(i64, i64)],
     spans: &[(i64, i64)],
-    embedded: Option<&[i64]>,
-) -> Result<(), &'static str> {
-    let Some(embedded) = embedded else {
-        if !fit.safe_without_reference() {
-            return Err("no embedded track, and not a clear plain shift of 5 s or more");
+    embedded: &[i64],
+) -> Option<TrackFit> {
+    let scaled =
+        |ratio: f64| -> Vec<i64> { cues.iter().map(|c| (c.0 as f64 * ratio) as i64).collect() };
+    // 1.0 comes first: it wins unless another ratio is clearly better.
+    let mut chosen = (1.0, 0, 0);
+    for ratio in RATIOS {
+        let (shift, met) = best_shift(&scaled(ratio), embedded);
+        if met as f64 > chosen.2 as f64 * RATIO_ADVANTAGE {
+            chosen = (ratio, shift, met);
         }
-        return match align(windows, cues) {
-            Some(after) if after.in_sync() => Ok(()),
-            _ => Err("corrected timings do not check out"),
-        };
-    };
+    }
+    let (ratio, coarse, _) = chosen;
+    let starts = scaled(ratio);
+    let mut off: Vec<i64> = gaps(&starts, embedded, coarse).collect();
+    off.sort_unstable();
+    let offset_ms = coarse + off.get(off.len() / 2)?;
+
+    // Agreement by chance meets few cues, and about as many at some other shift.
+    let met = gaps(&starts, embedded, offset_ms).count() as f64;
+    let inside = starts
+        .iter()
+        .map(|t| t + offset_ms)
+        .filter(|t| spans.iter().any(|(from, to)| t >= from && t < to))
+        .count()
+        .min(embedded.len());
+    let steps = MAX_OFFSET_MS / NEAR_STEP_MS;
+    let runner_up = (-steps..=steps)
+        .map(|i| i * NEAR_STEP_MS)
+        .filter(|shift| (shift - offset_ms).abs() > SAME_PEAK_MS)
+        .map(|shift| gaps(&starts, embedded, shift).count())
+        .max()
+        .unwrap_or(0) as f64;
+    if met < TRACK_MIN_SHARE * inside as f64 || runner_up > TRACK_MAX_RUNNER_UP * met {
+        return None;
+    }
+
     let mut judged = 0;
     for &(from, to) in spans {
-        let starts: Vec<i64> = cues
+        let here: Vec<i64> = starts
             .iter()
-            .map(|c| c.0)
+            .map(|t| t + offset_ms)
             .filter(|&t| t >= from + EDGE_MS && t < to - EDGE_MS)
             .collect();
         let there: Vec<i64> = embedded
@@ -207,18 +251,39 @@ pub fn confirm(
             .copied()
             .filter(|&t| t >= from && t < to)
             .collect();
-        if starts.len() < MIN_REFERENCE_CUES || there.len() < MIN_REFERENCE_CUES {
+        if here.len() < MIN_REFERENCE_CUES || there.len() < MIN_REFERENCE_CUES {
             continue;
         }
-        if residual(&starts, &there).abs() > SHIFTED_MS {
-            return Err("the embedded track disagrees");
+        if best_shift(&here, &there).0.abs() > TRACK_AGREE_MS {
+            return None;
         }
         judged += 1;
     }
-    if judged < 2 {
-        return Err("embedded track too sparse to confirm");
+    (judged >= 2).then_some(TrackFit { ratio, offset_ms })
+}
+
+/// May the correction heard in the audio be written when the video has no track to go by?
+pub fn confirm_by_audio(
+    fit: &Fit,
+    windows: &[Window],
+    corrected: &[(i64, i64)],
+) -> Result<(), &'static str> {
+    if !fit.safe_without_reference() {
+        return Err("no embedded track, and not a clear plain shift of 5 s or more");
     }
-    Ok(())
+    match align(windows, corrected) {
+        Some(after) if after.in_sync() => Ok(()),
+        _ => Err("corrected timings do not check out"),
+    }
+}
+
+/// Whether two files differ in their timing lines only.
+pub fn same_text(a: &[u8], b: &[u8]) -> bool {
+    fn text(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+        raw.split(|&c| c == b'\n')
+            .filter(|line| !line.windows(3).any(|w| w == b"-->"))
+    }
+    text(a).eq(text(b))
 }
 
 /// A ratio with its score at every offset.
@@ -537,29 +602,87 @@ mod tests {
     }
 
     #[test]
-    fn the_embedded_track_has_the_last_word() {
+    fn follows_the_embedded_track() {
         let spoken = dialogue();
-        let spans = [(0, 100_000), (100_000, 200_000), (200_000, 300_000)];
+        let spans = [(0, 120_000), (120_000, 240_000), (240_000, 360_000)];
         let embedded: Vec<i64> = spoken.iter().map(|c| c.0).collect();
-        let by = |ms: i64| -> Vec<(i64, i64)> {
-            spoken.iter().map(|&(s, e)| (s + ms, e + ms)).collect()
+        let moved = |f: &dyn Fn(i64) -> i64| -> Vec<(i64, i64)> {
+            spoken.iter().map(|&(s, e)| (f(s), f(e))).collect()
         };
-        let nothing_heard = Fit {
-            ratio: 1.001,
-            offset_ms: 200,
-            score: 1.0,
-            runner_up: 0.9,
-            windows: vec![],
+        let fit = |cues: &[(i64, i64)]| align_to_track(cues, &spans, &embedded);
+
+        let late = fit(&moved(&|t| t + 3_850)).unwrap();
+        assert_eq!((late.ratio, late.offset_ms), (1.0, -3_850));
+        assert!(!late.in_sync());
+        assert!(fit(&spoken).unwrap().in_sync());
+
+        let ratio = 25.0 / 23.976;
+        let slow = fit(&moved(&|t| (t as f64 / ratio) as i64)).unwrap();
+        assert!((slow.ratio - ratio).abs() < 1e-9, "{slow:?}");
+        assert!(slow.offset_ms.abs() <= 5, "{slow:?}");
+
+        // A scene added in the middle: no single correction suits every stretch.
+        let cut = moved(&|t| if t > 180_000 { t + 9_000 } else { t });
+        assert!(fit(&cut).is_none());
+        assert!(align_to_track(&spoken, &spans, &embedded[..5]).is_none());
+    }
+
+    /// Real tracks: `SUBCHECK_TRACKS=<dir>` with `<n>.srt`, `<n>.starts` (one embedded cue start
+    /// in ms per line), `<n>.spans` (`from to` per line) and `<n>.name`. Every subtitle is also tried
+    /// against other videos' tracks, which must all be refused.
+    #[test]
+    #[ignore = "needs local samples, which are not committed"]
+    fn track_calibration() {
+        let root =
+            std::path::PathBuf::from(std::env::var("SUBCHECK_TRACKS").expect("SUBCHECK_TRACKS"));
+        let read = |i: usize, ext: &str| std::fs::read(root.join(format!("{i}.{ext}"))).unwrap();
+        let numbers = |i: usize, ext: &str| -> Vec<i64> {
+            String::from_utf8(read(i, ext))
+                .unwrap()
+                .split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect()
         };
-        let check = |cues: &[(i64, i64)], embedded: Option<&[i64]>| {
-            confirm(&nothing_heard, &[], cues, &spans, embedded)
+        let count = (0..)
+            .take_while(|i| root.join(format!("{i}.srt")).exists())
+            .count();
+        let fit = |sub: usize, video: usize| {
+            let spans: Vec<(i64, i64)> = numbers(video, "spans")
+                .chunks(2)
+                .map(|c| (c[0], c[1]))
+                .collect();
+            align_to_track(
+                &parse_srt(&read(sub, "srt")),
+                &spans,
+                &numbers(video, "starts"),
+            )
         };
-        assert_eq!(check(&by(500), Some(&embedded)), Ok(()));
-        let off = Err("the embedded track disagrees");
-        assert_eq!(check(&by(2_000), Some(&embedded)), off);
-        let sparse = Err("embedded track too sparse to confirm");
-        assert_eq!(check(&by(0), Some(&embedded[..5])), sparse);
-        assert!(check(&by(0), None).is_err());
+        let (mut wrong, mut accepted) = (0, 0);
+        for i in 0..count {
+            println!(
+                "{} {:?}",
+                String::from_utf8_lossy(&read(i, "name")),
+                fit(i, i)
+            );
+            for step in [1, 2, 7, 19, 37] {
+                let other = (i + step) % count;
+                wrong += 1;
+                if let Some(found) = fit(i, other) {
+                    accepted += 1;
+                    println!("  WRONG PAIR ACCEPTED {i} against {other}: {found:?}");
+                }
+            }
+        }
+        println!("right pairs: {count}, wrong pairs accepted: {accepted}/{wrong}");
+    }
+
+    #[test]
+    fn same_text_ignores_timing_lines_only() {
+        let a = b"1\n00:00:01,000 --> 00:00:02,000\nbonjour\n";
+        let retimed = b"1\n00:00:07,000 --> 00:00:08,000\nbonjour\n";
+        let other = b"1\n00:00:01,000 --> 00:00:02,000\nbonsoir\n";
+        assert!(same_text(a, retimed));
+        assert!(!same_text(a, other));
     }
 
     #[test]

@@ -2,7 +2,10 @@
 //! ones when asked to (`FIX=1`) and the correction can be trusted.
 mod align;
 
-use crate::align::{BIN_MS, Fit, Verdict, Window, align, confirm, parse_srt, retime};
+use crate::align::{
+    BIN_MS, Fit, Verdict, Window, align, align_to_track, confirm_by_audio, parse_srt, retime,
+    same_text,
+};
 use anyhow::{Context, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -226,7 +229,23 @@ fn backup_of(sub: &Path) -> PathBuf {
     sub.with_extension("srt.orig")
 }
 
-/// The corrected file, or why this one is left alone.
+/// Whether the backup holds this very subtitle, as opposed to one that was replaced since (Bazarr
+/// upgrades). Restoring a backup by copying it over the file therefore stays restored.
+fn already_corrected(sub: &Path, raw: &[u8]) -> bool {
+    let backup = backup_of(sub);
+    backup.exists() && std::fs::read(backup).map_or(true, |old| same_text(&old, raw))
+}
+
+struct Correction {
+    ratio: f64,
+    offset_ms: i64,
+    source: String,
+    fixed: Vec<u8>,
+}
+
+/// What to write over a file the audio finds shifted; `Ok(None)` when the video's own subtitles
+/// show it is in sync, `Err` when it is left alone. Those subtitles, when present, give the
+/// correction; otherwise the audio does, under stricter conditions.
 fn plan(
     sub: &Path,
     raw: &[u8],
@@ -234,19 +253,42 @@ fn plan(
     windows: &[Window],
     spans: &[(i64, i64)],
     embedded: Option<&[i64]>,
-) -> Result<Vec<u8>, &'static str> {
-    // One correction per file: a second one would stack on the first.
-    // shortcut: a file replaced later by Bazarr is then only reported.
-    if backup_of(sub).exists() {
+) -> Result<Option<Correction>, &'static str> {
+    let (ratio, offset_ms, source) = match embedded {
+        Some(embedded) => {
+            let track = align_to_track(&parse_srt(raw), spans, embedded)
+                .ok_or("the embedded track cannot tell")?;
+            if track.in_sync() {
+                return Ok(None);
+            }
+            (track.ratio, track.offset_ms, "embedded track".to_owned())
+        }
+        None => {
+            let peak = format!("audio, second peak {:.2}", fit.runner_up / fit.score);
+            (fit.ratio, fit.offset_ms, peak)
+        }
+    };
+    // One correction per subtitle: a second one would stack on the first.
+    if already_corrected(sub, raw) {
         return Err("already corrected once");
     }
-    let fixed = retime(raw, fit.ratio, fit.offset_ms).ok_or("UTF-16 file")?;
-    confirm(fit, windows, &parse_srt(&fixed), spans, embedded)?;
-    Ok(fixed)
+    let fixed = retime(raw, ratio, offset_ms).ok_or("UTF-16 file")?;
+    if embedded.is_none() {
+        confirm_by_audio(fit, windows, &parse_srt(&fixed))?;
+    }
+    Ok(Some(Correction {
+        ratio,
+        offset_ms,
+        source,
+        fixed,
+    }))
 }
 
-/// Rewrites `sub` in place, keeping the original next to it as `.srt.orig`.
-fn rewrite(sub: &Path, fixed: &[u8]) -> anyhow::Result<()> {
+/// Rewrites `sub` in place, keeping what it held next to it as `.srt.orig`.
+fn rewrite(sub: &Path, raw: &[u8], fixed: &[u8]) -> anyhow::Result<()> {
+    if std::fs::read(sub)? != raw {
+        bail!("changed while it was being checked, left alone");
+    }
     let backup = backup_of(sub);
     std::fs::copy(sub, &backup).context("backup")?;
     // In place, not by rename: on a union filesystem a new file could land on another disk.
@@ -325,27 +367,42 @@ fn main() -> anyhow::Result<()> {
                     println!("OK       {}", sub.display());
                 }
                 Some((Verdict::Shifted, f)) => {
-                    let found = format!(
-                        "{:+.1} s, ratio {:.4}, second peak {:.2}",
+                    let heard = format!(
+                        "{:+.1} s, ratio {:.4}",
                         f.offset_ms as f64 / 1000.0,
-                        f.ratio,
-                        f.runner_up / f.score
+                        f.ratio
                     );
-                    let outcome = embedded_starts(video, &spans).and_then(|embedded| {
-                        match plan(sub, &raw, f, &windows, &spans, embedded.as_deref()) {
-                            Err(why) => Ok(Err(why)),
-                            Ok(_) if !apply => Ok(Err("would be corrected with FIX=1")),
-                            Ok(fixed) => rewrite(sub, &fixed).map(Ok),
+                    let planned = embedded_starts(video, &spans)
+                        .map(|embedded| plan(sub, &raw, f, &windows, &spans, embedded.as_deref()));
+                    match planned {
+                        Ok(Ok(None)) => {
+                            ok += 1;
+                            println!("OK       {} (embedded track)", sub.display());
                         }
-                    });
-                    match outcome {
-                        Ok(Ok(())) => {
-                            fixed += 1;
-                            println!("CORRIGE  {found}  {}", sub.display());
+                        Ok(Ok(Some(c))) => {
+                            let found = format!(
+                                "{:+.1} s, ratio {:.4}, {}",
+                                c.offset_ms as f64 / 1000.0,
+                                c.ratio,
+                                c.source
+                            );
+                            if !apply {
+                                shifted += 1;
+                                println!(
+                                    "DECALE   {found} (would be corrected with FIX=1)  {}",
+                                    sub.display()
+                                );
+                            } else if let Err(err) = rewrite(sub, &raw, &c.fixed) {
+                                errors += 1;
+                                println!("ERREUR   {}: {err:#}", sub.display());
+                            } else {
+                                fixed += 1;
+                                println!("CORRIGE  {found}  {}", sub.display());
+                            }
                         }
                         Ok(Err(why)) => {
                             shifted += 1;
-                            println!("DECALE   {found} ({why})  {}", sub.display());
+                            println!("DECALE   {heard} ({why})  {}", sub.display());
                         }
                         Err(err) => {
                             errors += 1;
@@ -410,12 +467,21 @@ mod tests {
             .collect();
         let fit = align(&windows, &parse_srt(srt.as_bytes())).unwrap();
         let spans = [(0, 50_000), (60_000, 110_000), (120_000, 170_000)];
-        let check = || plan(&sub, srt.as_bytes(), &fit, &windows, &spans, None);
-        rewrite(&sub, &check().expect("a plain 6 s shift")).unwrap();
+        let check = |raw: &str| plan(&sub, raw.as_bytes(), &fit, &windows, &spans, None);
+        let correction = check(&srt).unwrap().expect("a plain 6 s shift");
+        assert!(rewrite(&sub, b"something else", &correction.fixed).is_err());
+        rewrite(&sub, srt.as_bytes(), &correction.fixed).unwrap();
         assert_ne!(std::fs::read_to_string(&sub).unwrap(), srt);
         let backup = dir.join("Film.fr.srt.orig");
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), srt);
-        assert_eq!(check(), Err("already corrected once"));
+        // Neither the corrected file nor a restored original is touched again.
+        let done = Some("already corrected once");
+        let corrected = std::fs::read_to_string(&sub).unwrap();
+        assert_eq!(check(&corrected).err(), done);
+        assert_eq!(check(&srt).err(), done);
+        // A different subtitle in its place (Bazarr upgrade) is judged afresh.
+        let upgraded = srt.replace("bonjour", "salut");
+        assert!(check(&upgraded).unwrap().is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
