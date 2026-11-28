@@ -256,9 +256,10 @@ struct Correction {
     fixed: Vec<u8>,
 }
 
-/// What to write over a file the audio finds shifted; `Ok(None)` when the video's own subtitles
-/// show it is in sync, `Err` when it is left alone. Those subtitles, when present, give the
-/// correction; otherwise the audio does, under stricter conditions.
+/// What to write over a file the audio finds shifted, or why it is left alone. The video's own
+/// subtitles, when present, give the correction, but they can be off the sound themselves: the
+/// audio must not clearly disagree with the result. Without them the audio decides, under stricter
+/// conditions.
 fn plan(
     sub: &Path,
     raw: &[u8],
@@ -266,13 +267,15 @@ fn plan(
     windows: &[Window],
     spans: &[(i64, i64)],
     embedded: Option<&[i64]>,
-) -> Result<Option<Correction>, &'static str> {
+) -> Result<Correction, &'static str> {
+    const DISAGREE: &str = "the audio and the embedded track disagree";
     let (ratio, offset_ms, source) = match embedded {
         Some(embedded) => {
             let track = align_to_track(&parse_srt(raw), spans, embedded)
                 .ok_or("the embedded track cannot tell")?;
+            // The audio found the file shifted: a track that calls it fine contradicts it.
             if track.in_sync() {
-                return Ok(None);
+                return Err(DISAGREE);
             }
             (track.ratio, track.offset_ms, "embedded track".to_owned())
         }
@@ -286,15 +289,18 @@ fn plan(
         return Err("already corrected once");
     }
     let fixed = retime(raw, ratio, offset_ms).ok_or("UTF-16 file")?;
+    let corrected = parse_srt(&fixed);
     if embedded.is_none() {
-        confirm_by_audio(fit, windows, &parse_srt(&fixed))?;
+        confirm_by_audio(fit, windows, &corrected)?;
+    } else if align(windows, &corrected).is_some_and(|a| a.verdict() == Verdict::Shifted) {
+        return Err(DISAGREE);
     }
-    Ok(Some(Correction {
+    Ok(Correction {
         ratio,
         offset_ms,
         source,
         fixed,
-    }))
+    })
 }
 
 /// Rewrites `sub` in place, keeping what it held next to it as `.srt.orig`.
@@ -403,11 +409,7 @@ fn main() -> anyhow::Result<()> {
                     let planned = embedded_starts(video, &spans)
                         .map(|embedded| plan(sub, &raw, f, &windows, &spans, embedded.as_deref()));
                     match planned {
-                        Ok(Ok(None)) => {
-                            ok += 1;
-                            println!("OK       {} (embedded track)", sub.display());
-                        }
-                        Ok(Ok(Some(c))) => {
+                        Ok(Ok(c)) => {
                             let found = format!(
                                 "{:+.1} s, ratio {:.4}, {}",
                                 c.offset_ms as f64 / 1000.0,
@@ -496,7 +498,7 @@ mod tests {
         let fit = align(&windows, &parse_srt(srt.as_bytes())).unwrap();
         let spans = [(0, 50_000), (60_000, 110_000), (120_000, 170_000)];
         let check = |raw: &str| plan(&sub, raw.as_bytes(), &fit, &windows, &spans, None);
-        let correction = check(&srt).unwrap().expect("a plain 6 s shift");
+        let correction = check(&srt).expect("a plain 6 s shift");
         assert!(rewrite(&sub, b"something else", &correction.fixed).is_err());
         rewrite(&sub, srt.as_bytes(), &correction.fixed).unwrap();
         assert_ne!(std::fs::read_to_string(&sub).unwrap(), srt);
@@ -509,7 +511,23 @@ mod tests {
         assert_eq!(check(&srt).err(), done);
         // A different subtitle in its place (Bazarr upgrade) is judged afresh.
         let upgraded = srt.replace("bonjour", "salut");
-        assert!(check(&upgraded).unwrap().is_some());
+        assert!(check(&upgraded).is_ok());
+        // A track that agrees with the sound gives the correction; one that is off it does not.
+        let with_track = |by: i64| {
+            let embedded: Vec<i64> = spoken.iter().map(|c| c.0 + by).collect();
+            plan(
+                &sub,
+                upgraded.as_bytes(),
+                &fit,
+                &windows,
+                &spans,
+                Some(&embedded),
+            )
+        };
+        assert_eq!(with_track(0).map(|c| c.offset_ms).ok(), Some(-6_000));
+        let disagree = Some("the audio and the embedded track disagree");
+        assert_eq!(with_track(2_000).err(), disagree);
+        assert_eq!(with_track(6_000).err(), disagree);
         // The backup stays with its own subtitle, and is moved aside once that one is replaced.
         assert!(!retire_stale_backup(&sub, corrected.as_bytes()).unwrap());
         assert!(backup.exists());

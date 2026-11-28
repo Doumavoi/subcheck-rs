@@ -20,8 +20,9 @@ then slid over it (±60 s, and the usual framerate ratios) to find where they fi
 Only files the audio finds `DECALE`:
 
 - **The video has its own text subtitles** (not forced, English first): the correction is taken from
-  them, by laying cue starts over cue starts. Every stretch must agree within half a second, otherwise
-  nothing is written. If they show the file is in sync, it is reported `OK`.
+  them, by laying cue starts over cue starts, and every stretch must agree within half a second. The
+  audio must not clearly disagree with the result, since such tracks can be off the sound themselves.
+  Otherwise nothing is written.
 - **It has none:** the audio gives the correction, and only a plain shift (no framerate ratio) of 5 s
   or more with a second peak at most half the best one and every window agreeing is written.
 
@@ -32,10 +33,10 @@ correction). A file replaced by another subtitle (Bazarr upgrades, say) is judge
 backup of the previous one is moved to `.srt.orig.old` so that it is not restored by mistake.
 
 `INCONNU` files are never touched: re-timing the subtitles of another episode would only make them
-look right. The audio detector is not reliable on its own: checked against embedded tracks, it would
-have moved a file that was already in sync (5 s off at the end) and mis-shifted another by 2 s.
-`INCONNU` is not proof of a bad file either: on a cartoon full of music about a third of good
-subtitles land there. Everything was tuned on one small library.
+look right. Neither source is reliable on its own: one film's embedded track was 2 s ahead of its
+own sound, and the audio can find a confident place for subtitles of something else. `INCONNU` is not
+proof of a bad file either: on a cartoon full of music about a third of good subtitles land there.
+Everything was tuned on one small library.
 
 ## Run
 
