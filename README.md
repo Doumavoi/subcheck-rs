@@ -17,15 +17,21 @@ then slid over it (±60 s, and the usual framerate ratios) to find where they fi
 
 ## What gets fixed
 
-Only a `DECALE` file that is at least 2 s off (or has a framerate mismatch), with a second peak at
-most half the best one and every window agreeing. Only the timing lines are rewritten, whatever the
-encoding. The original stays next to it as `<name>.srt.orig`, and a file is corrected once: to undo,
-rename the `.orig` back. `INCONNU` files are never touched: re-timing the subtitles of another
-episode would only make them look right.
+A `DECALE` file is rewritten only if the correction can be trusted:
 
-`INCONNU` is not proof of a bad file. On a cartoon full of music about a third of good subtitles
-land there. The thresholds were tuned on a small set (10 films, 12 episodes, one library), and a
-`DECALE` of tens of seconds deserves a look on screen before acting.
+- **The video has its own text subtitles** (not forced, English first): in every stretch, the corrected
+  cues must start within a second of theirs.
+- **It has none:** only a plain shift (no framerate ratio) of 5 s or more, with a second peak at most
+  half the best one and every window agreeing.
+
+Only the timing lines are rewritten, whatever the encoding. The original stays next to the file as
+`<name>.srt.orig`, and a file is corrected once: to undo, rename the `.orig` back. `INCONNU` files are
+never touched: re-timing the subtitles of another episode would only make them look right.
+
+The audio detector is not reliable on its own. Checked against embedded tracks, it would have moved a
+file that was already in sync (framerate ratio, 5 s off at the end) and mis-shifted another by 2 s,
+hence the rules above. `INCONNU` is not proof of a bad file either: on a cartoon full of music about a
+third of good subtitles land there. Everything was tuned on one small library.
 
 ## Run
 

@@ -1,8 +1,8 @@
-//! Checks that sidecar subtitles are in sync with the audio of their video, and fixes the
-//! clearly shifted ones when asked to (`FIX=1`).
+//! Checks that sidecar subtitles are in sync with the audio of their video, and fixes shifted
+//! ones when asked to (`FIX=1`) and the correction can be trusted.
 mod align;
 
-use crate::align::{BIN_MS, Fit, Verdict, Window, align, parse_srt, retime};
+use crate::align::{BIN_MS, Fit, Verdict, Window, align, confirm, parse_srt, retime};
 use anyhow::{Context, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -78,24 +78,86 @@ fn duration_secs(video: &Path) -> anyhow::Result<f64> {
     Ok(String::from_utf8_lossy(&out).trim().parse()?)
 }
 
-fn listen(video: &Path) -> anyhow::Result<Vec<Window>> {
-    let total = duration_secs(video)?;
-    let length = WINDOW_SECS.min(total * 0.25);
-    POSITIONS
+/// (from, to) in ms of the three stretches that are looked at.
+fn stretches(total: f64) -> [(i64, i64); 3] {
+    let length = WINDOW_SECS.min(total * 0.25).floor() as i64;
+    POSITIONS.map(|position| {
+        let start = (total * position - length as f64 / 2.0).max(0.0) as i64;
+        (start * 1000, (start + length) * 1000)
+    })
+}
+
+fn listen(video: &Path, spans: &[(i64, i64)]) -> anyhow::Result<Vec<Window>> {
+    spans
         .iter()
-        .map(|position| {
-            let start = (total * position - length / 2.0).max(0.0).floor();
+        .map(|&(from, to)| {
             let mut cmd = Command::new("ffmpeg");
             cmd.args(["-v", "error", "-nostdin"])
-                .args(["-ss", &start.to_string(), "-t", &length.floor().to_string()])
+                .args(["-ss", &(from / 1000).to_string()])
+                .args(["-t", &((to - from) / 1000).to_string()])
                 .arg("-i")
                 .arg(video)
                 .args(["-map", "0:a:0", "-vn", "-ac", "1"])
                 .args(["-ar", &SAMPLE_RATE.to_string(), "-f", "s16le", "-"]);
             let pcm = run("ffmpeg", &mut cmd)?;
-            Ok(Window::new(start as i64 * 1000, &speech(&pcm)))
+            Ok(Window::new(from, &speech(&pcm)))
         })
         .collect()
+}
+
+/// Stream index of the video's own subtitles to compare with: text, not forced, English first.
+/// Reads `ffprobe -of compact=p=0` lines.
+fn pick_track(streams: &str) -> Option<u32> {
+    let mut first = None;
+    for line in streams.lines() {
+        let field = |key: &str| {
+            line.split('|')
+                .filter_map(|f| f.split_once('='))
+                .find_map(|(k, v)| (k == key).then_some(v))
+        };
+        let text = matches!(field("codec_name"), Some("subrip" | "ass" | "mov_text"));
+        if !text || field("disposition:forced") == Some("1") {
+            continue;
+        }
+        let Some(index) = field("index").and_then(|i| i.parse().ok()) else {
+            continue;
+        };
+        if field("tag:language") == Some("eng") {
+            return Some(index);
+        }
+        first = first.or(Some(index));
+    }
+    first
+}
+
+/// Cue starts (ms, sorted) of that track inside the stretches; `None` without such a track.
+fn embedded_starts(video: &Path, spans: &[(i64, i64)]) -> anyhow::Result<Option<Vec<i64>>> {
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(["-v", "error", "-select_streams", "s", "-show_entries"])
+        .arg("stream=index,codec_name:stream_disposition=forced:stream_tags=language")
+        .args(["-of", "compact=p=0"])
+        .arg(video);
+    let Some(index) = pick_track(&String::from_utf8_lossy(&run("ffprobe", &mut cmd)?)) else {
+        return Ok(None);
+    };
+    let intervals: Vec<String> = spans
+        .iter()
+        .map(|&(from, to)| format!("{}%+{}", from / 1000, (to - from) / 1000))
+        .collect();
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(["-v", "error", "-select_streams", &index.to_string()])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .args(["-read_intervals", &intervals.join(",")])
+        .arg(video);
+    let out = run("ffprobe", &mut cmd)?;
+    let mut starts: Vec<i64> = String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok())
+        .map(|secs| (secs * 1000.0) as i64)
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    Ok(Some(starts))
 }
 
 /// `Movie.fr.srt`, `Movie.fr.sdh.srt`… but not forced tracks: too few lines to judge.
@@ -160,36 +222,39 @@ fn to_check(
         .collect()
 }
 
-/// Rewrites `sub` in place, keeping the original next to it as `.srt.orig`. `Ok(Err(why))` when
-/// the file is deliberately left alone.
-fn fix(
+fn backup_of(sub: &Path) -> PathBuf {
+    sub.with_extension("srt.orig")
+}
+
+/// The corrected file, or why this one is left alone.
+fn plan(
     sub: &Path,
     raw: &[u8],
     fit: &Fit,
     windows: &[Window],
-) -> anyhow::Result<Result<(), &'static str>> {
-    if !fit.safe_to_fix() {
-        return Ok(Err("not sure enough, or too small"));
-    }
+    spans: &[(i64, i64)],
+    embedded: Option<&[i64]>,
+) -> Result<Vec<u8>, &'static str> {
     // One correction per file: a second one would stack on the first.
     // shortcut: a file replaced later by Bazarr is then only reported.
-    let backup = sub.with_extension("srt.orig");
-    if backup.exists() {
-        return Ok(Err("already corrected once"));
+    if backup_of(sub).exists() {
+        return Err("already corrected once");
     }
-    let Some(fixed) = retime(raw, fit.ratio, fit.offset_ms) else {
-        return Ok(Err("UTF-16 file"));
-    };
-    if !align(windows, &parse_srt(&fixed)).is_some_and(|f| f.in_sync()) {
-        return Ok(Err("corrected timings do not check out"));
-    }
+    let fixed = retime(raw, fit.ratio, fit.offset_ms).ok_or("UTF-16 file")?;
+    confirm(fit, windows, &parse_srt(&fixed), spans, embedded)?;
+    Ok(fixed)
+}
+
+/// Rewrites `sub` in place, keeping the original next to it as `.srt.orig`.
+fn rewrite(sub: &Path, fixed: &[u8]) -> anyhow::Result<()> {
+    let backup = backup_of(sub);
     std::fs::copy(sub, &backup).context("backup")?;
     // In place, not by rename: on a union filesystem a new file could land on another disk.
-    std::fs::write(sub, &fixed).context("write")?;
+    std::fs::write(sub, fixed).context("write")?;
     if std::fs::read(sub)? != fixed {
         bail!("read back differs, original kept in {}", backup.display());
     }
-    Ok(Ok(()))
+    Ok(())
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -232,8 +297,12 @@ fn main() -> anyhow::Result<()> {
     let (mut ok, mut fixed, mut shifted, mut unknown, mut errors) = (0, 0, 0, 0, 0);
     for (video, subs) in &videos {
         // Decode the audio once, then judge every sidecar of that video.
-        let windows = match listen(video) {
-            Ok(w) => w,
+        let heard = duration_secs(video).and_then(|total| {
+            let spans = stretches(total);
+            Ok((listen(video, &spans)?, spans))
+        });
+        let (windows, spans) = match heard {
+            Ok(heard) => heard,
             Err(err) => {
                 errors += 1;
                 println!("ERREUR   {}: {err:#}", video.display());
@@ -262,13 +331,13 @@ fn main() -> anyhow::Result<()> {
                         f.ratio,
                         f.runner_up / f.score
                     );
-                    let outcome = if apply {
-                        fix(sub, &raw, f, &windows)
-                    } else if f.safe_to_fix() {
-                        Ok(Err("would be corrected with FIX=1"))
-                    } else {
-                        Ok(Err("not sure enough, or too small"))
-                    };
+                    let outcome = embedded_starts(video, &spans).and_then(|embedded| {
+                        match plan(sub, &raw, f, &windows, &spans, embedded.as_deref()) {
+                            Err(why) => Ok(Err(why)),
+                            Ok(_) if !apply => Ok(Err("would be corrected with FIX=1")),
+                            Ok(fixed) => rewrite(sub, &fixed).map(Ok),
+                        }
+                    });
                     match outcome {
                         Ok(Ok(())) => {
                             fixed += 1;
@@ -324,7 +393,7 @@ mod tests {
         };
         let srt: String = spoken
             .iter()
-            .map(|&(s, e)| format!("1\n{} --> {}\nbonjour\n\n", at(s + 4_000), at(e + 4_000)))
+            .map(|&(s, e)| format!("1\n{} --> {}\nbonjour\n\n", at(s + 6_000), at(e + 6_000)))
             .collect();
         std::fs::write(&sub, &srt).unwrap();
         let windows: Vec<Window> = [0i64, 60_000, 120_000]
@@ -340,14 +409,25 @@ mod tests {
             })
             .collect();
         let fit = align(&windows, &parse_srt(srt.as_bytes())).unwrap();
-        let outcome = fix(&sub, srt.as_bytes(), &fit, &windows).unwrap();
-        assert_eq!(outcome, Ok(()), "{fit:?}");
+        let spans = [(0, 50_000), (60_000, 110_000), (120_000, 170_000)];
+        let check = || plan(&sub, srt.as_bytes(), &fit, &windows, &spans, None);
+        rewrite(&sub, &check().expect("a plain 6 s shift")).unwrap();
         assert_ne!(std::fs::read_to_string(&sub).unwrap(), srt);
         let backup = dir.join("Film.fr.srt.orig");
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), srt);
-        let again = fix(&sub, srt.as_bytes(), &fit, &windows).unwrap();
-        assert_eq!(again, Err("already corrected once"));
+        assert_eq!(check(), Err("already corrected once"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compares_with_the_full_english_text_track() {
+        let streams = "index=2|codec_name=hdmv_pgs_subtitle|tag:language=eng\n\
+            index=3|codec_name=subrip|disposition:forced=1|tag:language=eng\n\
+            index=4|codec_name=subrip|disposition:forced=0|tag:language=fre\n\
+            index=5|codec_name=ass|disposition:forced=0|tag:language=eng\n";
+        assert_eq!(pick_track(streams), Some(5));
+        assert_eq!(pick_track("index=4|codec_name=subrip\n"), Some(4));
+        assert_eq!(pick_track(""), None);
     }
 
     #[test]

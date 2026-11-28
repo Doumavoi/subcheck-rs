@@ -107,9 +107,16 @@ const SHIFTED_MS: i64 = 1_000;
 /// Rewriting a file asks for more than reporting it. Wrong pairs with two agreeing windows never
 /// got below 0.68.
 const FIX_MAX_RUNNER_UP: f64 = 0.5;
-/// Below this, the detector's own bias is too large a share of the correction.
-const FIX_MIN_MS: i64 = 2_000;
+/// Audio alone: against embedded tracks, plain shifts this large were right, small ones and
+/// framerate ratios sometimes were not (a file in sync would have ended 5 s late).
+const UNCHECKED_MIN_MS: i64 = 5_000;
 const FIXED_MS: i64 = 500;
+/// A re-timed cue starting this close to an embedded one is taken to be the same line.
+const NEAR_MS: i64 = 300;
+const NEAR_STEP_MS: i64 = 100;
+const MIN_REFERENCE_CUES: usize = 12;
+/// Cues this close to the edge of a stretch may have their partner outside it.
+const EDGE_MS: i64 = 5_000;
 
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
@@ -128,10 +135,11 @@ impl Fit {
             .count()
     }
 
-    /// Sure enough, and far enough off, to rewrite the file.
-    pub fn safe_to_fix(&self) -> bool {
+    /// Sure enough to rewrite the file with nothing but the audio to go by.
+    pub fn safe_without_reference(&self) -> bool {
         self.verdict() == Verdict::Shifted
-            && (self.offset_ms.abs() >= FIX_MIN_MS || self.ratio != 1.0)
+            && self.ratio == 1.0
+            && self.offset_ms.abs() >= UNCHECKED_MIN_MS
             && self.runner_up <= self.score * FIX_MAX_RUNNER_UP
             && self.agreeing() == self.windows.iter().flatten().count()
     }
@@ -149,6 +157,68 @@ impl Fit {
             Verdict::Ok
         }
     }
+}
+
+/// Shift to add to `starts` so that most of them meet one of the `reference` starts (sorted).
+fn residual(starts: &[i64], reference: &[i64]) -> i64 {
+    let met = |d: i64| {
+        starts
+            .iter()
+            .filter(|&&t| {
+                let i = reference.partition_point(|&r| r < t + d - NEAR_MS);
+                reference.get(i).is_some_and(|&r| r <= t + d + NEAR_MS)
+            })
+            .count()
+    };
+    let steps = MAX_OFFSET_MS / NEAR_STEP_MS;
+    (-steps..=steps)
+        .map(|i| i * NEAR_STEP_MS)
+        .max_by_key(|&d| (met(d), -d.abs()))
+        .unwrap_or(0)
+}
+
+/// May the re-timed `cues` be written? A video with its own text track (`embedded` cue starts,
+/// sorted) must agree in every stretch; otherwise only an unambiguous, large, plain shift passes.
+pub fn confirm(
+    fit: &Fit,
+    windows: &[Window],
+    cues: &[(i64, i64)],
+    spans: &[(i64, i64)],
+    embedded: Option<&[i64]>,
+) -> Result<(), &'static str> {
+    let Some(embedded) = embedded else {
+        if !fit.safe_without_reference() {
+            return Err("no embedded track, and not a clear plain shift of 5 s or more");
+        }
+        return match align(windows, cues) {
+            Some(after) if after.in_sync() => Ok(()),
+            _ => Err("corrected timings do not check out"),
+        };
+    };
+    let mut judged = 0;
+    for &(from, to) in spans {
+        let starts: Vec<i64> = cues
+            .iter()
+            .map(|c| c.0)
+            .filter(|&t| t >= from + EDGE_MS && t < to - EDGE_MS)
+            .collect();
+        let there: Vec<i64> = embedded
+            .iter()
+            .copied()
+            .filter(|&t| t >= from && t < to)
+            .collect();
+        if starts.len() < MIN_REFERENCE_CUES || there.len() < MIN_REFERENCE_CUES {
+            continue;
+        }
+        if residual(&starts, &there).abs() > SHIFTED_MS {
+            return Err("the embedded track disagrees");
+        }
+        judged += 1;
+    }
+    if judged < 2 {
+        return Err("embedded track too sparse to confirm");
+    }
+    Ok(())
 }
 
 /// A ratio with its score at every offset.
@@ -436,8 +506,8 @@ mod tests {
             .flat_map(|&(s, e)| {
                 let times = format!(
                     "1\r\n{} --> {}\r\n",
-                    stamp(s + 4_000, ','),
-                    stamp(e + 4_000, ',')
+                    stamp(s + 6_000, ','),
+                    stamp(e + 6_000, ',')
                 );
                 [times.as_bytes(), b"\xe9t\xe9\r\n\r\n"].concat()
             })
@@ -447,7 +517,7 @@ mod tests {
             .map(|start| speech_for(&spoken, start, 60_000))
             .collect();
         let fit = align(&windows, &parse_srt(&srt)).unwrap();
-        assert!(fit.safe_to_fix(), "{fit:?}");
+        assert!(fit.safe_without_reference(), "{fit:?}");
         let fixed = retime(&srt, fit.ratio, fit.offset_ms).unwrap();
         assert!(align(&windows, &parse_srt(&fixed)).unwrap().in_sync());
         assert_eq!(parse_srt(&fixed), spoken);
@@ -467,7 +537,33 @@ mod tests {
     }
 
     #[test]
-    fn only_large_and_unambiguous_shifts_are_fixed() {
+    fn the_embedded_track_has_the_last_word() {
+        let spoken = dialogue();
+        let spans = [(0, 100_000), (100_000, 200_000), (200_000, 300_000)];
+        let embedded: Vec<i64> = spoken.iter().map(|c| c.0).collect();
+        let by = |ms: i64| -> Vec<(i64, i64)> {
+            spoken.iter().map(|&(s, e)| (s + ms, e + ms)).collect()
+        };
+        let nothing_heard = Fit {
+            ratio: 1.001,
+            offset_ms: 200,
+            score: 1.0,
+            runner_up: 0.9,
+            windows: vec![],
+        };
+        let check = |cues: &[(i64, i64)], embedded: Option<&[i64]>| {
+            confirm(&nothing_heard, &[], cues, &spans, embedded)
+        };
+        assert_eq!(check(&by(500), Some(&embedded)), Ok(()));
+        let off = Err("the embedded track disagrees");
+        assert_eq!(check(&by(2_000), Some(&embedded)), off);
+        let sparse = Err("embedded track too sparse to confirm");
+        assert_eq!(check(&by(0), Some(&embedded[..5])), sparse);
+        assert!(check(&by(0), None).is_err());
+    }
+
+    #[test]
+    fn without_a_reference_only_large_plain_shifts_are_fixed() {
         let fit = |offset_ms: i64, ratio: f64, runner_up: f64, third: i64| Fit {
             ratio,
             offset_ms,
@@ -475,11 +571,11 @@ mod tests {
             runner_up,
             windows: vec![Some(offset_ms), Some(offset_ms), Some(third)],
         };
-        assert!(fit(5_000, 1.0, 0.3, 5_100).safe_to_fix());
-        assert!(fit(0, 0.96, 0.3, 0).safe_to_fix());
-        assert!(!fit(1_500, 1.0, 0.3, 1_500).safe_to_fix());
-        assert!(!fit(5_000, 1.0, 0.6, 5_000).safe_to_fix());
-        assert!(!fit(5_000, 1.0, 0.3, -30_000).safe_to_fix());
+        assert!(fit(5_000, 1.0, 0.3, 5_100).safe_without_reference());
+        assert!(!fit(9_000, 0.96, 0.3, 9_000).safe_without_reference());
+        assert!(!fit(4_000, 1.0, 0.3, 4_000).safe_without_reference());
+        assert!(!fit(5_000, 1.0, 0.6, 5_000).safe_without_reference());
+        assert!(!fit(5_000, 1.0, 0.3, -30_000).safe_without_reference());
     }
 
     #[test]
