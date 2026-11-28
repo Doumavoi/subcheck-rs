@@ -28,8 +28,8 @@ Only files the audio finds `DECALE`:
 Only the timing lines are rewritten, whatever the encoding. The original stays next to the file as
 `<name>.srt.orig`. **To undo, copy the `.orig` over the `.srt` and keep it**: a subtitle whose text
 matches its `.orig` is never touched again (renaming the `.orig` would let the next run redo the
-correction). A file replaced by another subtitle (Bazarr upgrades, say) is judged afresh and the
-`.orig` then holds that new original.
+correction). A file replaced by another subtitle (Bazarr upgrades, say) is judged afresh, and the
+backup of the previous one is moved to `.srt.orig.old` so that it is not restored by mistake.
 
 `INCONNU` files are never touched: re-timing the subtitles of another episode would only make them
 look right. The audio detector is not reliable on its own: checked against embedded tracks, it would

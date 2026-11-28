@@ -236,6 +236,19 @@ fn already_corrected(sub: &Path, raw: &[u8]) -> bool {
     backup.exists() && std::fs::read(backup).map_or(true, |old| same_text(&old, raw))
 }
 
+/// A backup of a subtitle that has since been replaced would restore the wrong one: it is moved to
+/// `.srt.orig.old`. `true` when that happened.
+fn retire_stale_backup(sub: &Path, raw: &[u8]) -> std::io::Result<bool> {
+    let backup = backup_of(sub);
+    match std::fs::read(&backup) {
+        Ok(old) if !same_text(&old, raw) => {
+            std::fs::rename(&backup, sub.with_extension("srt.orig.old"))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 struct Correction {
     ratio: f64,
     offset_ms: i64,
@@ -360,6 +373,21 @@ fn main() -> anyhow::Result<()> {
                     continue;
                 }
             };
+            // Whatever the verdict: a replacement that is already fine must not keep the old backup.
+            if apply {
+                match retire_stale_backup(sub, &raw) {
+                    Ok(true) => println!(
+                        "ORIG     replaced subtitle, old backup now .srt.orig.old  {}",
+                        sub.display()
+                    ),
+                    Ok(false) => {}
+                    Err(err) => {
+                        errors += 1;
+                        println!("ERREUR   {}: backup: {err}", sub.display());
+                        continue;
+                    }
+                }
+            }
             let fit = align(&windows, &parse_srt(&raw));
             match fit.as_ref().map(|f| (f.verdict(), f)) {
                 Some((Verdict::Ok, _)) => {
@@ -482,6 +510,12 @@ mod tests {
         // A different subtitle in its place (Bazarr upgrade) is judged afresh.
         let upgraded = srt.replace("bonjour", "salut");
         assert!(check(&upgraded).unwrap().is_some());
+        // The backup stays with its own subtitle, and is moved aside once that one is replaced.
+        assert!(!retire_stale_backup(&sub, corrected.as_bytes()).unwrap());
+        assert!(backup.exists());
+        assert!(retire_stale_backup(&sub, upgraded.as_bytes()).unwrap());
+        assert!(!backup.exists());
+        assert!(dir.join("Film.fr.srt.orig.old").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
